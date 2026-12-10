@@ -1973,6 +1973,120 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "d3d11")]
+    #[test]
+    fn test_browser_back_and_forward_commands_are_keys() -> anyhow::Result<()> {
+        use std::{cell::RefCell, rc::Rc};
+
+        use anyhow::Context as _;
+        use gpui::{Application, Context, FocusHandle, Window, WindowOptions, div, prelude::*};
+        use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+        use windows::Win32::{
+            Foundation::{HWND, LPARAM, WPARAM},
+            System::SystemServices::{APPCOMMAND_BROWSER_BACKWARD, APPCOMMAND_BROWSER_FORWARD},
+            UI::WindowsAndMessaging::{
+                FAPPCOMMAND_KEY, FAPPCOMMAND_MOUSE, FAPPCOMMAND_OEM, PostQuitMessage, SendMessageW,
+                WM_APPCOMMAND,
+            },
+        };
+
+        use super::WindowsPlatform;
+
+        struct KeyTarget {
+            focus_handle: FocusHandle,
+            keys: Rc<RefCell<Vec<String>>>,
+        }
+
+        impl Render for KeyTarget {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let keys = self.keys.clone();
+                div()
+                    .track_focus(&self.focus_handle)
+                    .size_full()
+                    .on_key_down(move |event, _, _| {
+                        let keystroke = &event.keystroke;
+                        assert_eq!(keystroke.modifiers, Default::default());
+                        keys.borrow_mut().push(keystroke.key.clone())
+                    })
+            }
+        }
+
+        let platform = Rc::new(WindowsPlatform::new(false)?);
+        let keys = Rc::new(RefCell::new(Vec::new()));
+        let outcome = Rc::new(RefCell::new(None));
+        Application::with_platform(platform).run({
+            let keys = keys.clone();
+            let outcome = outcome.clone();
+            move |cx| {
+                // Like the Windows window smoke test in CI, skip where no window can be shown.
+                if cx.graphical_environment().is_none() {
+                    *outcome.borrow_mut() = Some(Ok(None));
+                    // SAFETY: called on the thread whose message loop `run` drives.
+                    unsafe { PostQuitMessage(0) };
+                    return;
+                }
+                let options = WindowOptions {
+                    focus: false,
+                    ..Default::default()
+                };
+                let window = cx.open_window(options, |window, cx| {
+                    let focus_handle = cx.focus_handle();
+                    window.focus(&focus_handle, cx);
+                    cx.new(|_| KeyTarget { focus_handle, keys })
+                });
+                cx.spawn(async move |cx| {
+                    let result = async {
+                        let window = window.await?;
+                        let hwnd = window.update(cx, |_, window, _| {
+                            match window.window_handle().map(|handle| handle.as_raw()) {
+                                Ok(RawWindowHandle::Win32(handle)) => {
+                                    Some(HWND(handle.hwnd.get() as _))
+                                }
+                                _ => None,
+                            }
+                        })?;
+                        let hwnd = hwnd.context("window has no HWND")?;
+                        let send = |command: u32, device: u32| {
+                            let lparam = ((command | device) as isize) << 16;
+                            // SAFETY: `hwnd` is the window just opened, which is still open.
+                            unsafe {
+                                SendMessageW(
+                                    hwnd,
+                                    WM_APPCOMMAND,
+                                    Some(WPARAM(hwnd.0 as usize)),
+                                    Some(LPARAM(lparam)),
+                                )
+                            }
+                            .0
+                        };
+                        // Gesture and mouse software send these in place of a key press.
+                        let answers = [
+                            send(APPCOMMAND_BROWSER_BACKWARD.0, FAPPCOMMAND_MOUSE),
+                            send(APPCOMMAND_BROWSER_FORWARD.0, FAPPCOMMAND_OEM),
+                            // A keyboard's Browser Back key already arrived as a key press.
+                            send(APPCOMMAND_BROWSER_BACKWARD.0, FAPPCOMMAND_KEY),
+                        ];
+                        anyhow::Ok(Some(answers))
+                    }
+                    .await;
+                    *outcome.borrow_mut() = Some(result);
+                    // SAFETY: called on the thread whose message loop `run` drives.
+                    unsafe { PostQuitMessage(0) };
+                })
+                .detach();
+            }
+        });
+
+        let Some(answers) = outcome.take().context("launch task did not run")?? else {
+            eprintln!("skipped: the platform started headless, so no window can be shown");
+            return Ok(());
+        };
+        assert_eq!(*keys.borrow(), ["back", "forward"]);
+        // `TRUE` for the commands delivered as keys; the keyboard's is left to the system.
+        assert_eq!(answers[..2], [1, 1]);
+        Ok(())
+    }
+
     #[test]
     fn test_read_credential_with_username() {
         assert_eq!(

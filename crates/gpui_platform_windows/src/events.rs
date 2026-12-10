@@ -151,6 +151,7 @@ impl WindowsWindowInner {
             WM_SYSKEYUP => self.handle_syskeyup_msg(wparam, lparam),
             WM_KEYUP => self.handle_keyup_msg(wparam, lparam),
             WM_CHAR => self.handle_char_msg(wparam),
+            WM_APPCOMMAND => self.handle_app_command_msg(lparam),
             WM_IME_STARTCOMPOSITION => self.handle_ime_position(handle),
             WM_IME_COMPOSITION => self.handle_ime_composition(handle, lparam),
             WM_SETCURSOR => self.handle_set_cursor(handle, lparam),
@@ -495,6 +496,35 @@ impl WindowsWindowInner {
         });
 
         Some(0)
+    }
+
+    /// Gesture and mouse software send `APPCOMMAND_BROWSER_BACKWARD` and `_FORWARD` instead of a
+    /// key press or a side button. They're delivered as the `back` and `forward` keys, which
+    /// `VK_BROWSER_BACK` and `VK_BROWSER_FORWARD` already are. A command from the keyboard is left
+    /// alone, since its key press was delivered already.
+    fn handle_app_command_msg(&self, lparam: LPARAM) -> Option<isize> {
+        let command = u32::from(lparam.hiword());
+        if command & FAPPCOMMAND_MASK == FAPPCOMMAND_KEY {
+            return None;
+        }
+        let key = match command & !FAPPCOMMAND_MASK {
+            command if command == APPCOMMAND_BROWSER_BACKWARD.0 => "back",
+            command if command == APPCOMMAND_BROWSER_FORWARD.0 => "forward",
+            _ => return None,
+        };
+        let mut func = self.state.callbacks.input.take()?;
+        func(PlatformInput::KeyDown(KeyDownEvent {
+            keystroke: Keystroke {
+                modifiers: Modifiers::default(),
+                key: key.to_string(),
+                key_char: None,
+            },
+            is_held: false,
+            prefer_character_input: false,
+        }));
+        self.state.callbacks.input.set(Some(func));
+        // `TRUE` tells the system the command was handled.
+        Some(1)
     }
 
     fn handle_mouse_down_msg(
