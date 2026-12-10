@@ -151,6 +151,7 @@ impl WindowsWindowInner {
             WM_SYSKEYUP => self.handle_syskeyup_msg(wparam, lparam),
             WM_KEYUP => self.handle_keyup_msg(wparam, lparam),
             WM_CHAR => self.handle_char_msg(wparam),
+            WM_PASTE => self.handle_paste_msg(),
             WM_IME_STARTCOMPOSITION => self.handle_ime_position(handle),
             WM_IME_COMPOSITION => self.handle_ime_composition(handle, lparam),
             WM_SETCURSOR => self.handle_set_cursor(handle, lparam),
@@ -494,6 +495,26 @@ impl WindowsWindowInner {
             input_handler.replace_text_in_range(None, &input);
         });
 
+        Some(0)
+    }
+
+    /// Clipboard managers paste the item they just put on the clipboard by sending `WM_PASTE`.
+    /// `DefWindowProc` ignores it in a window without an edit control, so it's delivered as the
+    /// Ctrl+V it stands for, and the focused element pastes as it does from the keyboard. The
+    /// keystroke carries its own Ctrl, since the key isn't down when a program only sends the
+    /// message.
+    fn handle_paste_msg(&self) -> Option<isize> {
+        let mut func = self.state.callbacks.input.take()?;
+        func(PlatformInput::KeyDown(KeyDownEvent {
+            keystroke: Keystroke {
+                modifiers: Modifiers::control(),
+                key: "v".to_string(),
+                key_char: None,
+            },
+            is_held: false,
+            prefer_character_input: false,
+        }));
+        self.state.callbacks.input.set(Some(func));
         Some(0)
     }
 

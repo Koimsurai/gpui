@@ -1973,6 +1973,105 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "d3d11")]
+    #[test]
+    fn test_wm_paste_is_ctrl_v() -> anyhow::Result<()> {
+        use std::{cell::RefCell, rc::Rc};
+
+        use anyhow::Context as _;
+        use gpui::{
+            Application, Context, FocusHandle, Keystroke, Window, WindowOptions, div, prelude::*,
+        };
+        use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+        use windows::Win32::{
+            Foundation::HWND,
+            UI::WindowsAndMessaging::{PostQuitMessage, SendMessageW, WM_PASTE},
+        };
+
+        use super::WindowsPlatform;
+
+        struct KeyTarget {
+            focus_handle: FocusHandle,
+            keystrokes: Rc<RefCell<Vec<Keystroke>>>,
+        }
+
+        impl Render for KeyTarget {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let keystrokes = self.keystrokes.clone();
+                div()
+                    .track_focus(&self.focus_handle)
+                    .size_full()
+                    .on_key_down(move |event, _, _| {
+                        keystrokes.borrow_mut().push(event.keystroke.clone())
+                    })
+            }
+        }
+
+        let platform = Rc::new(WindowsPlatform::new(false)?);
+        let keystrokes = Rc::new(RefCell::new(Vec::new()));
+        let outcome = Rc::new(RefCell::new(None));
+        Application::with_platform(platform).run({
+            let keystrokes = keystrokes.clone();
+            let outcome = outcome.clone();
+            move |cx| {
+                // Like the Windows window smoke test in CI, skip where no window can be shown.
+                if cx.graphical_environment().is_none() {
+                    *outcome.borrow_mut() = Some(Ok(false));
+                    // SAFETY: called on the thread whose message loop `run` drives.
+                    unsafe { PostQuitMessage(0) };
+                    return;
+                }
+                let options = WindowOptions {
+                    focus: false,
+                    ..Default::default()
+                };
+                let window = cx.open_window(options, |window, cx| {
+                    let focus_handle = cx.focus_handle();
+                    window.focus(&focus_handle, cx);
+                    cx.new(|_| KeyTarget {
+                        focus_handle,
+                        keystrokes,
+                    })
+                });
+                cx.spawn(async move |cx| {
+                    let result = async {
+                        let window = window.await?;
+                        let hwnd = window.update(cx, |_, window, _| {
+                            match window.window_handle().map(|handle| handle.as_raw()) {
+                                Ok(RawWindowHandle::Win32(handle)) => {
+                                    Some(HWND(handle.hwnd.get() as _))
+                                }
+                                _ => None,
+                            }
+                        })?;
+                        let hwnd = hwnd.context("window has no HWND")?;
+                        // SAFETY: `hwnd` is the window just opened, which is still open.
+                        unsafe { SendMessageW(hwnd, WM_PASTE, None, None) };
+                        anyhow::Ok(true)
+                    }
+                    .await;
+                    *outcome.borrow_mut() = Some(result);
+                    // SAFETY: called on the thread whose message loop `run` drives.
+                    unsafe { PostQuitMessage(0) };
+                })
+                .detach();
+            }
+        });
+
+        if !outcome.take().context("launch task did not run")?? {
+            eprintln!("skipped: the platform started headless, so no window can be shown");
+            return Ok(());
+        }
+        let keystrokes = keystrokes.borrow();
+        let [keystroke] = keystrokes.as_slice() else {
+            panic!("expected one key press, got {keystrokes:?}");
+        };
+        assert_eq!(keystroke.key, "v");
+        assert!(keystroke.modifiers.control);
+        assert!(!keystroke.modifiers.alt && !keystroke.modifiers.shift);
+        Ok(())
+    }
+
     #[test]
     fn test_read_credential_with_username() {
         assert_eq!(
