@@ -117,7 +117,7 @@ pub(crate) struct WindowsWindowInner {
     pub(crate) main_receiver: PriorityQueueReceiver<RunnableVariant>,
     pub(crate) platform_window_handle: HWND,
     pub(crate) parent_hwnd: Option<HWND>,
-    windows_build_number: u32,
+    pub(crate) windows_build_number: u32,
 }
 
 impl WindowsWindowState {
@@ -621,7 +621,7 @@ impl WindowsWindow {
 
         register_drag_drop(&this)?;
         set_non_rude_hwnd(hwnd, !fullscreen);
-        configure_dwm_dark_mode(hwnd, appearance);
+        configure_dwm_dark_mode(hwnd, appearance, windows_build_number);
         if params.kind == WindowKind::PopUp {
             hide_dwm_border(hwnd, windows_build_number);
         }

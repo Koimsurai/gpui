@@ -138,19 +138,38 @@ pub(crate) fn load_cursor(style: CursorStyle) -> Option<HCURSOR> {
 }
 
 /// This function is used to configure the dark mode for the window built-in title bar.
-pub(crate) fn configure_dwm_dark_mode(hwnd: HWND, appearance: WindowAppearance) {
+pub(crate) fn configure_dwm_dark_mode(
+    hwnd: HWND,
+    appearance: WindowAppearance,
+    windows_build_number: u32,
+) {
+    let Some(attribute) = dark_mode_attribute(windows_build_number) else {
+        return;
+    };
     let dark_mode_enabled: BOOL = match appearance {
         WindowAppearance::Dark | WindowAppearance::VibrantDark => true.into(),
         WindowAppearance::Light | WindowAppearance::VibrantLight => false.into(),
     };
+    // SAFETY: `dark_mode_enabled` outlives the call, and its size is passed with it.
     unsafe {
         DwmSetWindowAttribute(
             hwnd,
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            attribute,
             &dark_mode_enabled as *const _ as _,
             std::mem::size_of::<BOOL>() as u32,
         )
         .log_err();
+    }
+}
+
+/// The attribute that asks DWM for a dark window frame, which Windows 10 renumbered in 20H1.
+/// Builds before 1809 have none, and asking with an unknown attribute fails.
+fn dark_mode_attribute(windows_build_number: u32) -> Option<DWMWINDOWATTRIBUTE> {
+    match windows_build_number {
+        18985.. => Some(DWMWA_USE_IMMERSIVE_DARK_MODE),
+        // `DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1`, which the windows crate doesn't define.
+        17763..18985 => Some(DWMWINDOWATTRIBUTE(19)),
+        _ => None,
     }
 }
 
@@ -213,5 +232,30 @@ impl Drop for ComApartment {
     fn drop(&mut self) {
         // SAFETY: `new` initialized COM on this thread.
         unsafe { CoUninitialize() };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWINDOWATTRIBUTE};
+
+    use super::dark_mode_attribute;
+
+    #[test]
+    fn test_dark_mode_attribute_follows_the_build() {
+        // Windows 10 1803, the last build without a dark frame.
+        assert_eq!(dark_mode_attribute(17134), None);
+        // 1809 to 1909 know the attribute as 19.
+        assert_eq!(dark_mode_attribute(17763), Some(DWMWINDOWATTRIBUTE(19)));
+        assert_eq!(dark_mode_attribute(18363), Some(DWMWINDOWATTRIBUTE(19)));
+        // 20H1 and later, Windows 11 included, as 20.
+        assert_eq!(
+            dark_mode_attribute(19041),
+            Some(DWMWA_USE_IMMERSIVE_DARK_MODE)
+        );
+        assert_eq!(
+            dark_mode_attribute(26100),
+            Some(DWMWA_USE_IMMERSIVE_DARK_MODE)
+        );
     }
 }
