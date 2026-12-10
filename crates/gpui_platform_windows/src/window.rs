@@ -862,7 +862,7 @@ impl WindowResources {
 
         register_drag_drop(&this)?;
         set_non_rude_hwnd(hwnd, !fullscreen);
-        configure_dwm_dark_mode(hwnd, appearance);
+        configure_dwm_dark_mode(hwnd, appearance, windows_build_number);
         let is_popup = params.kind == WindowKind::PopUp;
         if is_popup {
             hide_dwm_border(hwnd, windows_build_number);
