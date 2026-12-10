@@ -111,7 +111,7 @@ impl WindowsWindowInner {
             WM_CLOSE => self.handle_close_msg(),
             WM_DESTROY => self.handle_destroy_msg(),
             WM_MOUSEMOVE => self.handle_mouse_move_msg(handle, lparam, wparam),
-            WM_MOUSELEAVE | WM_NCMOUSELEAVE => self.handle_mouse_leave_msg(),
+            WM_MOUSELEAVE | WM_NCMOUSELEAVE => self.handle_mouse_leave_msg(handle),
             WM_NCMOUSEMOVE => self.handle_nc_mouse_move_msg(handle, lparam),
             // Treat double click as a second single click, since we track the double clicks ourselves.
             // If you don't interact with any elements, this will fall through to the windows default
@@ -396,7 +396,20 @@ impl WindowsWindowInner {
         if handled { Some(0) } else { Some(1) }
     }
 
-    fn handle_mouse_leave_msg(&self) -> Option<isize> {
+    fn handle_mouse_leave_msg(&self, handle: HWND) -> Option<isize> {
+        self.state.mouse_tracking.set(false);
+        // Windows also sends these when the pointer moves between the client area
+        // and the frame. GPUI handles input in both, including its title bar
+        // buttons, which hit-test as non-client, so that isn't leaving the window.
+        // The next mouse move arms tracking again for the area it is in.
+        let mut cursor = POINT::default();
+        // SAFETY: `cursor` is a valid place to write the position to, and
+        // `WindowFromPoint` only reads the point.
+        if unsafe { GetCursorPos(&mut cursor) }.is_ok()
+            && unsafe { WindowFromPoint(cursor) } == handle
+        {
+            return Some(0);
+        }
         self.state.hovered.set(false);
         // The next window's `WM_SETCURSOR` picks its own cursor, so we just clear
         // the flag for tight `is_cursor_visible()` semantics.
@@ -1515,8 +1528,7 @@ impl WindowsWindowInner {
     }
 
     fn start_tracking_mouse(&self, handle: HWND, flags: TRACKMOUSEEVENT_FLAGS) {
-        if !self.state.hovered.get() {
-            self.state.hovered.set(true);
+        if !self.state.mouse_tracking.replace(true) {
             unsafe {
                 TrackMouseEvent(&mut TRACKMOUSEEVENT {
                     cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -1526,6 +1538,8 @@ impl WindowsWindowInner {
                 })
                 .log_err()
             };
+        }
+        if !self.state.hovered.replace(true) {
             if let Some(mut callback) = self.state.callbacks.hovered_status_change.take() {
                 callback(true);
                 self.state

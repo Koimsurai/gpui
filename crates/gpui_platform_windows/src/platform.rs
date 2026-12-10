@@ -1971,9 +1971,12 @@ mod tests {
         Ok(())
     }
 
+    /// Opens a window whose `on_hover` listener records into the returned list,
+    /// moves the window so the real cursor is inside it or not, and then sends
+    /// `WM_MOUSEMOVE` followed by `WM_MOUSELEAVE`. Returns `None` where no window
+    /// can be shown or the cursor can't be placed as asked.
     #[cfg(feature = "d3d11")]
-    #[test]
-    fn test_mouse_leave_ends_hover() -> anyhow::Result<()> {
+    fn hover_events_after_mouse_leave(cursor_inside: bool) -> anyhow::Result<Option<Vec<bool>>> {
         use std::{cell::RefCell, rc::Rc};
 
         use anyhow::Context as _;
@@ -1983,10 +1986,13 @@ mod tests {
         };
         use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
         use windows::Win32::{
-            Foundation::{HWND, LPARAM, WPARAM},
+            Foundation::{HWND, LPARAM, POINT, WPARAM},
             UI::{
                 Controls::WM_MOUSELEAVE,
-                WindowsAndMessaging::{PostQuitMessage, SendMessageW, WM_MOUSEMOVE},
+                WindowsAndMessaging::{
+                    GetCursorPos, HWND_TOPMOST, PostQuitMessage, SWP_NOACTIVATE, SWP_NOSIZE,
+                    SendMessageW, SetWindowPos, WM_MOUSEMOVE, WindowFromPoint,
+                },
             },
         };
 
@@ -2040,6 +2046,36 @@ mod tests {
                             }
                         })?;
                         let hwnd = hwnd.context("window has no HWND")?;
+                        let mut cursor = POINT::default();
+                        // SAFETY: `cursor` is a valid place to write the position to.
+                        if unsafe { GetCursorPos(&mut cursor) }.is_err() {
+                            return Ok(false);
+                        }
+                        // Move the window rather than the cursor, which belongs to whoever
+                        // runs the tests. 100 physical pixels into a 200x200 logical window
+                        // is inside it at any scale factor.
+                        let (x, y) = if cursor_inside {
+                            (cursor.x - 100, cursor.y - 100)
+                        } else {
+                            (cursor.x + 50, cursor.y + 50)
+                        };
+                        // SAFETY: `hwnd` is the window just opened, which is still open.
+                        unsafe {
+                            SetWindowPos(
+                                hwnd,
+                                Some(HWND_TOPMOST),
+                                x,
+                                y,
+                                0,
+                                0,
+                                SWP_NOSIZE | SWP_NOACTIVATE,
+                            )
+                        }?;
+                        // Another topmost window can still cover the cursor.
+                        // SAFETY: `WindowFromPoint` only reads the point.
+                        if (unsafe { WindowFromPoint(cursor) } == hwnd) != cursor_inside {
+                            return Ok(false);
+                        }
                         // SAFETY: `hwnd` is the window just opened, which is still open.
                         unsafe {
                             SendMessageW(
@@ -2062,11 +2098,34 @@ mod tests {
         });
 
         if !outcome.take().context("launch task did not run")?? {
-            eprintln!("skipped: the platform started headless, so no window can be shown");
-            return Ok(());
+            eprintln!("skipped: no window can be shown, or the cursor can't be placed as needed");
+            return Ok(None);
         }
-        assert_eq!(hover_events.borrow().first(), Some(&true));
-        assert_eq!(hover_events.borrow().last(), Some(&false));
+        Ok(Some(hover_events.take()))
+    }
+
+    #[cfg(feature = "d3d11")]
+    #[test]
+    fn test_mouse_leave_ends_hover() -> anyhow::Result<()> {
+        let Some(hover_events) = hover_events_after_mouse_leave(false)? else {
+            return Ok(());
+        };
+        assert_eq!(hover_events.first(), Some(&true));
+        assert_eq!(hover_events.last(), Some(&false));
+        Ok(())
+    }
+
+    /// Windows also sends `WM_MOUSELEAVE` when the pointer moves between the
+    /// client area and the frame, including GPUI's title bar buttons, which
+    /// hit-test as non-client. The pointer is still over the window then.
+    #[cfg(feature = "d3d11")]
+    #[test]
+    fn test_mouse_leave_within_window_keeps_hover() -> anyhow::Result<()> {
+        let Some(hover_events) = hover_events_after_mouse_leave(true)? else {
+            return Ok(());
+        };
+        assert_eq!(hover_events.first(), Some(&true));
+        assert!(!hover_events.contains(&false), "{hover_events:?}");
         Ok(())
     }
 
