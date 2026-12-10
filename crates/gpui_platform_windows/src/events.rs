@@ -398,13 +398,9 @@ impl WindowsWindowInner {
 
     fn handle_mouse_leave_msg(&self, handle: HWND) -> Option<isize> {
         self.state.mouse_tracking.set(false);
-        // Windows also sends these when the pointer moves between the client area
-        // and the frame. GPUI handles input in both, including its title bar
-        // buttons, which hit-test as non-client, so that isn't leaving the window.
-        // The next mouse move arms tracking again for the area it is in.
+        // WM_MOUSELEAVE is sent when the mouse moves between the client and non-client area.
+        // GPUI handles input in both, so it shouldn't count as leaving the window.
         let mut cursor = POINT::default();
-        // SAFETY: `cursor` is a valid place to write the position to, and
-        // `WindowFromPoint` only reads the point.
         if unsafe { GetCursorPos(&mut cursor) }.is_ok()
             && unsafe { WindowFromPoint(cursor) } == handle
         {
@@ -421,8 +417,6 @@ impl WindowsWindowInner {
                 .hovered_status_change
                 .set(Some(callback));
         }
-        // Windows sends no further `WM_MOUSEMOVE` once the pointer is out, so without this,
-        // hover listeners and tooltips keep the state of the last position inside.
         if let Some(mut func) = self.state.callbacks.input.take() {
             func(PlatformInput::MouseExited(MouseExitEvent {
                 position: self.state.mouse_position.get(),
