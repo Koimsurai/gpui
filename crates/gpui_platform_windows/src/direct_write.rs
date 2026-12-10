@@ -265,6 +265,7 @@ impl DirectWriteState {
                         font_collection,
                         &components.factory,
                         &this.system_font_collection,
+                        &this.custom_font_collection,
                         &components.system_ui_font_name,
                     )
                 })?;
@@ -335,10 +336,13 @@ impl DirectWriteState {
         Ok(())
     }
 
+    /// Builds the fallback for a font's fallback families, each looked up
+    /// among the fonts added with `add_fonts` first, then the system's.
     fn generate_font_fallbacks(
         fallbacks: &FontFallbacks,
         factory: &IDWriteFactory5,
         system_font_collection: &IDWriteFontCollection1,
+        custom_font_collection: &IDWriteFontCollection1,
     ) -> Result<Option<IDWriteFontFallback>> {
         let fallback_list = fallbacks.fallback_list();
         if fallback_list.is_empty() {
@@ -346,22 +350,29 @@ impl DirectWriteState {
         }
         unsafe {
             let builder = factory.CreateFontFallbackBuilder()?;
-            let font_set = &system_font_collection.GetFontSet()?;
+            let font_sets = [
+                (custom_font_collection, custom_font_collection.GetFontSet()?),
+                (system_font_collection, system_font_collection.GetFontSet()?),
+            ];
             let mut unicode_ranges = Vec::new();
             for family_name in fallback_list {
                 let family_name = HSTRING::from(family_name);
-                let Some(fonts) = font_set
-                    .GetMatchingFonts(
-                        &family_name,
-                        DWRITE_FONT_WEIGHT_NORMAL,
-                        DWRITE_FONT_STRETCH_NORMAL,
-                        DWRITE_FONT_STYLE_NORMAL,
-                    )
-                    .log_err()
+                let Some((collection, font_face)) =
+                    font_sets.iter().find_map(|(collection, font_set)| {
+                        let fonts = font_set
+                            .GetMatchingFonts(
+                                &family_name,
+                                DWRITE_FONT_WEIGHT_NORMAL,
+                                DWRITE_FONT_STRETCH_NORMAL,
+                                DWRITE_FONT_STYLE_NORMAL,
+                            )
+                            .log_err()?;
+                        if fonts.GetFontCount() == 0 {
+                            return None;
+                        }
+                        Some((*collection, fonts.GetFontFaceReference(0).log_err()?))
+                    })
                 else {
-                    continue;
-                };
-                let Ok(font_face) = fonts.GetFontFaceReference(0) else {
                     continue;
                 };
                 let font = font_face.CreateFontFace()?;
@@ -378,10 +389,13 @@ impl DirectWriteState {
                 else {
                     continue;
                 };
+                // Without a collection, DirectWrite looks the family up
+                // among the system's fonts only.
+                let collection: IDWriteFontCollection = collection.cast()?;
                 builder.AddMapping(
                     &unicode_ranges,
                     &[family_name.as_ptr()],
-                    None,
+                    &collection,
                     None,
                     None,
                     1.0,
@@ -413,6 +427,7 @@ impl DirectWriteState {
         collection: &IDWriteFontCollection1,
         factory: &IDWriteFactory5,
         system_font_collection: &IDWriteFontCollection1,
+        custom_font_collection: &IDWriteFontCollection1,
         system_ui_font_name: &SharedString,
     ) -> Option<FontInfo> {
         const SYSTEM_UI_FONT_NAME: &str = ".SystemUIFont";
@@ -423,16 +438,24 @@ impl DirectWriteState {
         };
         let fontset = unsafe { collection.GetFontSet().log_err()? };
         let font_family_h = HSTRING::from(family.as_str());
-        let font = unsafe {
+        let matching_fonts = |family: &HSTRING| unsafe {
             fontset
                 .GetMatchingFonts(
-                    &font_family_h,
+                    family,
                     font_weight_to_dwrite(weight),
                     DWRITE_FONT_STRETCH_NORMAL,
                     font_style_to_dwrite(style),
                 )
-                .log_err()?
+                .log_err()
         };
+        let mut font = matching_fonts(&font_family_h)?;
+        let mut font_family_h = font_family_h;
+        if unsafe { font.GetFontCount() } == 0
+            && let Some(wws_family) = wws_family_for_typographic_family(&fontset, &font_family_h)
+        {
+            font = matching_fonts(&wws_family)?;
+            font_family_h = wws_family;
+        }
         let total_number = unsafe { font.GetFontCount() };
         for index in 0..total_number {
             let res = maybe!({
@@ -441,9 +464,14 @@ impl DirectWriteState {
                 let direct_write_features =
                     unsafe { Self::generate_font_features(factory, features).log_err()? };
                 let fallbacks = fallbacks.as_ref().and_then(|fallbacks| {
-                    Self::generate_font_fallbacks(fallbacks, factory, system_font_collection)
-                        .log_err()
-                        .flatten()
+                    Self::generate_font_fallbacks(
+                        fallbacks,
+                        factory,
+                        system_font_collection,
+                        custom_font_collection,
+                    )
+                    .log_err()
+                    .flatten()
                 });
                 let font_info = FontInfo {
                     font_family_h: font_family_h.clone(),
@@ -1103,6 +1131,15 @@ impl DirectWriteState {
             &self.custom_font_collection,
             &components.locale,
         ));
+        // Fonts are found by their typographic family names too.
+        for collection in [&self.system_font_collection, &self.custom_font_collection] {
+            result.extend(get_typographic_names_from_collection(
+                collection,
+                &components.locale,
+            ));
+        }
+        result.sort_unstable();
+        result.dedup();
         result
     }
 }
@@ -1731,6 +1768,77 @@ fn get_font_names_from_collection(
     }
 }
 
+/// Returns the weight-stretch-style family name of the fonts in `fontset` whose
+/// typographic family name is `typographic_family`.
+///
+/// `IDWriteFontSet::GetMatchingFonts` and text formats only match the
+/// weight-stretch-style family name. A font with axes other than weight,
+/// stretch and style, such as a variable font with a `MONO` axis, puts those
+/// axes' instance names in that name ("Google Sans Code Monospace"), so its
+/// typographic family name ("Google Sans Code") alone matches nothing.
+fn wws_family_for_typographic_family(
+    fontset: &IDWriteFontSet,
+    typographic_family: &HSTRING,
+) -> Option<HSTRING> {
+    let property = DWRITE_FONT_PROPERTY {
+        propertyId: DWRITE_FONT_PROPERTY_ID_TYPOGRAPHIC_FAMILY_NAME,
+        propertyValue: PCWSTR(typographic_family.as_ptr()),
+        localeName: PCWSTR::null(),
+    };
+    // SAFETY: `property` borrows `typographic_family`, which outlives the call.
+    let fonts = unsafe { fontset.GetMatchingFonts2(&[property]).log_err()? };
+    // SAFETY: `fonts` is a valid font set returned by DirectWrite.
+    let families = unsafe {
+        fonts
+            .GetPropertyValues(DWRITE_FONT_PROPERTY_ID_WEIGHT_STRETCH_STYLE_FAMILY_NAME)
+            .log_err()?
+    };
+    // SAFETY: `families` is a valid string list, and `name` has room for the
+    // string and its null terminator.
+    unsafe {
+        if families.GetCount() == 0 {
+            return None;
+        }
+        let len = families.GetStringLength(0).log_err()?;
+        let mut name = vec![0u16; len as usize + 1];
+        families.GetString(0, &mut name).log_err()?;
+        Some(HSTRING::from_wide(&name[..len as usize]))
+    }
+}
+
+/// The typographic family names of a collection's fonts, in the locale's
+/// language where a font has it.
+fn get_typographic_names_from_collection(
+    collection: &IDWriteFontCollection1,
+    locale: &HSTRING,
+) -> impl Iterator<Item = String> {
+    // SAFETY: `collection` is a valid font collection, and `locale` outlives
+    // the call.
+    let names = unsafe {
+        maybe!({
+            collection
+                .GetFontSet()
+                .log_err()?
+                .GetPropertyValues2(DWRITE_FONT_PROPERTY_ID_TYPOGRAPHIC_FAMILY_NAME, locale)
+                .log_err()
+        })
+    };
+    names.into_iter().flat_map(|names| {
+        // SAFETY: `names` is a valid string list.
+        let count = unsafe { names.GetCount() };
+        (0..count).filter_map(move |index| {
+            // SAFETY: `index` is below the list's count, and `name` has room
+            // for the string and its null terminator.
+            unsafe {
+                let length = names.GetStringLength(index).log_err()? as usize;
+                let mut name = vec![0u16; length + 1];
+                names.GetString(index, &mut name).log_err()?;
+                Some(String::from_utf16_lossy(&name[..length]))
+            }
+        })
+    })
+}
+
 fn font_face_to_font(font_face: &IDWriteFontFace3, locale: &HSTRING) -> Option<Font> {
     let localized_family_name = unsafe { font_face.GetFamilyNames().log_err() }?;
     let family_name = get_name(localized_family_name, locale).log_err()?;
@@ -1819,7 +1927,14 @@ fn get_name(string: IDWriteLocalizedStrings, locale: &HSTRING) -> Result<String>
                 &mut exists as _,
             )?
         };
-        anyhow::ensure!(exists.as_bool(), "No localised string for {locale}");
+        if !exists.as_bool() {
+            // Some fonts are named only in the language they were made for, such as a Chinese
+            // font with just a Traditional Chinese name. Take the first name they have.
+            // SAFETY: `string` is a valid `IDWriteLocalizedStrings` owned by this function.
+            let count = unsafe { string.GetCount() };
+            anyhow::ensure!(count > 0, "No localised string for {locale}");
+            locale_name_index = 0;
+        }
     }
 
     let name_length = unsafe { string.GetStringLength(locale_name_index) }? as usize;
@@ -1918,13 +2033,17 @@ fn is_line_separator(character: char) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::DirectWriteTextSystem;
+    use super::{
+        DirectWriteTextSystem, get_font_names_from_collection,
+        get_typographic_names_from_collection,
+    };
     use crate::direct_write::{StringIndexConverter, glyph_utf16_start_indices};
     use anyhow::Result;
     use gpui::{
-        Font, FontRun, FontWeight, PlatformTextSystem, TextRun, TextSystem, WindowTextSystem, px,
+        Font, FontFallbacks, FontRun, FontWeight, PlatformTextSystem, TextRun, TextSystem,
+        WindowTextSystem, px,
     };
-    use std::sync::Arc;
+    use std::{borrow::Cow, sync::Arc};
     use windows::Win32::Graphics::DirectWrite::{DWRITE_FONT_STRETCH_NORMAL, DWRITE_TEXT_METRICS};
 
     #[test]
@@ -2287,6 +2406,66 @@ mod tests {
     }
 
     #[test]
+    fn fallbacks_include_added_fonts() -> Result<()> {
+        let fonts = DirectWriteTextSystem::new()?;
+        fonts.add_fonts(vec![
+            Cow::Borrowed(include_bytes!(
+                "../../../assets/fonts/lilex/Lilex-Regular.ttf"
+            )),
+            Cow::Borrowed(include_bytes!("../../gpui/test_fonts/GpuiTestColor.ttf")),
+        ])?;
+        // GpuiTestColor has a glyph for "A" but none for "b".
+        let font_id = fonts.font_id(&Font {
+            family: "GpuiTestColor".into(),
+            fallbacks: Some(FontFallbacks::from_fonts(vec!["Lilex".into()])),
+            ..Default::default()
+        })?;
+        let layout = fonts.layout_line("Ab", px(16.), &[FontRun { font_id, len: 2 }]);
+        let family_at = |index: usize| {
+            let run = layout
+                .runs
+                .iter()
+                .find(|run| run.glyphs.iter().any(|glyph| glyph.index == index))?;
+            Some(
+                fonts.state.read().fonts[run.font_id.0]
+                    .font_family_h
+                    .to_string(),
+            )
+        };
+        assert_eq!(family_at(0).as_deref(), Some("GpuiTestColor"));
+        assert_eq!(family_at(1).as_deref(), Some("Lilex"));
+        Ok(())
+    }
+
+    #[test]
+    fn families_are_found_by_typographic_name() -> Result<()> {
+        let fonts = DirectWriteTextSystem::new()?;
+        // Typographic names no weight-stretch-style family has, such as
+        // Windows 11's Segoe UI Variable, whose optical size axis splits it
+        // into "Segoe UI Variable Text" and others.
+        let typographic_only: Vec<String> = {
+            let state = fonts.state.read();
+            let locale = &fonts.components.locale;
+            let wws_names = get_font_names_from_collection(&state.system_font_collection, locale);
+            get_typographic_names_from_collection(&state.system_font_collection, locale)
+                .filter(|name| !wws_names.contains(name))
+                .collect()
+        };
+        let all_font_names = fonts.all_font_names();
+        for family in typographic_only {
+            assert!(all_font_names.contains(&family), "{family} is not listed");
+            for weight in [FontWeight::NORMAL, FontWeight::BOLD] {
+                fonts.font_id(&Font {
+                    family: family.clone().into(),
+                    weight,
+                    ..Default::default()
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_cluster_map() {
         let mut scratch = Vec::new();
         assert_eq!(glyph_utf16_start_indices(&[0], 1, &mut scratch), [0]);
@@ -2495,5 +2674,157 @@ mod tests {
         converter.reset("é");
         assert_eq!(converter.utf8_ix_for_utf16_ix(1), 2);
         assert_eq!(converter.utf16_to_utf8.capacity(), capacity);
+    }
+
+    #[test]
+    fn font_names_fall_back_to_the_first_name() -> Result<()> {
+        use windows::{
+            Win32::{
+                Foundation::{E_INVALIDARG, ERROR_INSUFFICIENT_BUFFER},
+                Graphics::DirectWrite::{IDWriteLocalizedStrings, IDWriteLocalizedStrings_Impl},
+            },
+            core::{BOOL, HSTRING, PCWSTR, PWSTR, implement},
+        };
+
+        /// Family names by locale, as DirectWrite hands them out.
+        #[implement(IDWriteLocalizedStrings)]
+        struct LocalizedNames(Vec<(&'static str, &'static str)>);
+
+        impl LocalizedNames {
+            fn entry(&self, index: u32) -> windows::core::Result<(&'static str, &'static str)> {
+                self.0
+                    .get(index as usize)
+                    .copied()
+                    .ok_or_else(|| E_INVALIDARG.into())
+            }
+        }
+
+        fn write_wide(text: &str, buffer: PWSTR, size: u32) -> windows::core::Result<()> {
+            let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+            if wide.len() > size as usize {
+                return Err(ERROR_INSUFFICIENT_BUFFER.to_hresult().into());
+            }
+            // SAFETY: the caller's buffer holds `size` UTF-16 units, at least `wide.len()`.
+            unsafe { std::ptr::copy_nonoverlapping(wide.as_ptr(), buffer.0, wide.len()) };
+            Ok(())
+        }
+
+        impl IDWriteLocalizedStrings_Impl for LocalizedNames_Impl {
+            fn GetCount(&self) -> u32 {
+                self.0.len() as u32
+            }
+
+            fn FindLocaleName(
+                &self,
+                locale_name: &PCWSTR,
+                index: *mut u32,
+                exists: *mut BOOL,
+            ) -> windows::core::Result<()> {
+                // SAFETY: the caller passes a NUL-terminated locale name.
+                let locale_name = unsafe { locale_name.to_string() }?;
+                let found = self
+                    .0
+                    .iter()
+                    .position(|(locale, _)| locale.eq_ignore_ascii_case(&locale_name));
+                // SAFETY: the caller passes valid pointers for both results. Like DirectWrite,
+                // a locale that isn't there answers `UINT_MAX`.
+                unsafe {
+                    *index = found.map_or(u32::MAX, |found| found as u32);
+                    *exists = found.is_some().into();
+                }
+                Ok(())
+            }
+
+            fn GetLocaleNameLength(&self, index: u32) -> windows::core::Result<u32> {
+                Ok(self.entry(index)?.0.encode_utf16().count() as u32)
+            }
+
+            fn GetLocaleName(
+                &self,
+                index: u32,
+                locale_name: PWSTR,
+                size: u32,
+            ) -> windows::core::Result<()> {
+                write_wide(self.entry(index)?.0, locale_name, size)
+            }
+
+            fn GetStringLength(&self, index: u32) -> windows::core::Result<u32> {
+                Ok(self.entry(index)?.1.encode_utf16().count() as u32)
+            }
+
+            fn GetString(&self, index: u32, buffer: PWSTR, size: u32) -> windows::core::Result<()> {
+                write_wide(self.entry(index)?.1, buffer, size)
+            }
+        }
+
+        let simplified_chinese = HSTRING::from("zh-CN");
+        let names: IDWriteLocalizedStrings =
+            LocalizedNames(vec![("zh-tw", "測試字型"), ("en-us", "Test Font")]).into();
+        assert_eq!(super::get_name(names, &simplified_chinese)?, "Test Font");
+        // Some fonts are named only in the language they were made for.
+        let names: IDWriteLocalizedStrings = LocalizedNames(vec![("zh-tw", "測試字型")]).into();
+        assert_eq!(super::get_name(names, &simplified_chinese)?, "測試字型");
+        let names: IDWriteLocalizedStrings = LocalizedNames(Vec::new()).into();
+        assert!(super::get_name(names, &simplified_chinese).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_variable_font_draws_bold_with_its_bold_instance() -> Result<()> {
+        let fonts = DirectWriteTextSystem::new()?;
+        fonts.add_fonts(vec![std::borrow::Cow::Borrowed(include_bytes!(
+            "../../gpui/test_fonts/GpuiTestVariable.ttf"
+        ))])?;
+        let family = "GpuiTestVariable";
+        let regular = fonts.font_id(&gpui::font(family))?;
+        let bold = fonts.font_id(&Font {
+            weight: FontWeight::BOLD,
+            ..gpui::font(family)
+        })?;
+        assert_ne!(regular, bold);
+
+        let ink_width = |font_id: gpui::FontId| {
+            let glyph_id = fonts.glyph_for_char(font_id, 'l').unwrap();
+            let params = gpui::RenderGlyphParams {
+                font_id,
+                glyph_id,
+                font_size: px(64.),
+                subpixel_variant: Default::default(),
+                scale_factor: 1.,
+                is_emoji: false,
+                subpixel_rendering: false,
+                dilation: 0,
+            };
+            fonts.glyph_raster_bounds(&params).unwrap().size.width.0
+        };
+        assert!(
+            ink_width(bold) > ink_width(regular),
+            "bold stem {} should be wider than regular stem {}",
+            ink_width(bold),
+            ink_width(regular)
+        );
+
+        let layout = fonts.layout_line(
+            "thin bold",
+            px(16.),
+            &[
+                FontRun {
+                    font_id: regular,
+                    len: 5,
+                },
+                FontRun {
+                    font_id: bold,
+                    len: 4,
+                },
+            ],
+        );
+        let font_ids = layout
+            .runs
+            .iter()
+            .flat_map(|run| run.glyphs.iter().map(|_| run.font_id))
+            .collect::<Vec<_>>();
+        assert_eq!(font_ids[..5], [regular; 5]);
+        assert_eq!(font_ids[5..], [bold; 4]);
+        Ok(())
     }
 }
