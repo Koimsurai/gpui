@@ -65,11 +65,7 @@ pub struct WindowsWindowState {
     pub last_reported_modifiers: Cell<Option<Modifiers>>,
     pub last_reported_capslock: Cell<Option<Capslock>>,
     pub hovered: Cell<bool>,
-    /// Whether `TrackMouseEvent` is armed to send a leave message. Windows
-    /// disarms it whenever it sends one, including when the pointer only moves
-    /// between the client area and the frame, so this can be false while
-    /// `hovered` is true.
-    pub(crate) mouse_tracking: Cell<bool>,
+    pub mouse_tracking: Cell<bool>,
     pub last_visibility: Cell<Option<WindowVisibility>>,
     pub direct_manipulation: DirectManipulationHandler,
 
