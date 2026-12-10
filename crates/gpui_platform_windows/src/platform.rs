@@ -1971,6 +1971,95 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "d3d11")]
+    #[test]
+    fn test_mouse_leave_ends_hover() -> anyhow::Result<()> {
+        use std::{cell::RefCell, rc::Rc};
+
+        use anyhow::Context as _;
+        use gpui::{
+            Application, Bounds, Context, Window, WindowBounds, WindowOptions, div, point,
+            prelude::*, px, size,
+        };
+        use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+        use windows::Win32::{
+            Foundation::{HWND, LPARAM, WPARAM},
+            UI::{
+                Controls::WM_MOUSELEAVE,
+                WindowsAndMessaging::{PostQuitMessage, SendMessageW, WM_MOUSEMOVE},
+            },
+        };
+
+        use super::WindowsPlatform;
+
+        struct HoverTarget(Rc<RefCell<Vec<bool>>>);
+
+        impl Render for HoverTarget {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let hover_events = self.0.clone();
+                div()
+                    .id("target")
+                    .size_full()
+                    .on_hover(move |hovered, _, _| hover_events.borrow_mut().push(*hovered))
+            }
+        }
+
+        let platform = Rc::new(WindowsPlatform::new(false)?);
+        let hover_events = Rc::new(RefCell::new(Vec::new()));
+        let outcome = Rc::new(RefCell::new(None));
+        Application::with_platform(platform).run({
+            let hover_events = hover_events.clone();
+            let outcome = outcome.clone();
+            move |cx| {
+                let options = WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(0.), px(0.)),
+                        size(px(200.), px(200.)),
+                    ))),
+                    // Shown, since a hidden window has no size until it is first shown.
+                    focus: false,
+                    ..Default::default()
+                };
+                let window = cx.open_window(options, |_, cx| cx.new(|_| HoverTarget(hover_events)));
+                cx.spawn(async move |cx| {
+                    let result = async {
+                        let window = window.await?;
+                        let hwnd = window.update(cx, |_, window, _| {
+                            match window.window_handle().map(|handle| handle.as_raw()) {
+                                Ok(RawWindowHandle::Win32(handle)) => {
+                                    Some(HWND(handle.hwnd.get() as _))
+                                }
+                                _ => None,
+                            }
+                        })?;
+                        let hwnd = hwnd.context("window has no HWND")?;
+                        // SAFETY: `hwnd` is the window just opened, which is still open.
+                        unsafe {
+                            SendMessageW(
+                                hwnd,
+                                WM_MOUSEMOVE,
+                                Some(WPARAM(0)),
+                                Some(LPARAM(50 | (50 << 16))),
+                            );
+                            SendMessageW(hwnd, WM_MOUSELEAVE, None, None);
+                        }
+                        anyhow::Ok(())
+                    }
+                    .await;
+                    *outcome.borrow_mut() = Some(result);
+                    // SAFETY: called on the thread whose message loop `run` drives.
+                    unsafe { PostQuitMessage(0) };
+                })
+                .detach();
+            }
+        });
+
+        outcome.take().context("launch task did not run")??;
+        assert_eq!(hover_events.borrow().first(), Some(&true));
+        assert_eq!(hover_events.borrow().last(), Some(&false));
+        Ok(())
+    }
+
     #[test]
     fn test_read_credential_with_username() {
         assert_eq!(
