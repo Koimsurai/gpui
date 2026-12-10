@@ -2011,6 +2011,13 @@ mod tests {
             let hover_events = hover_events.clone();
             let outcome = outcome.clone();
             move |cx| {
+                // Like the Windows window smoke test in CI, skip where no window can be shown.
+                if cx.graphical_environment().is_none() {
+                    *outcome.borrow_mut() = Some(Ok(false));
+                    // SAFETY: called on the thread whose message loop `run` drives.
+                    unsafe { PostQuitMessage(0) };
+                    return;
+                }
                 let options = WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(Bounds::new(
                         point(px(0.), px(0.)),
@@ -2043,7 +2050,7 @@ mod tests {
                             );
                             SendMessageW(hwnd, WM_MOUSELEAVE, None, None);
                         }
-                        anyhow::Ok(())
+                        anyhow::Ok(true)
                     }
                     .await;
                     *outcome.borrow_mut() = Some(result);
@@ -2054,7 +2061,10 @@ mod tests {
             }
         });
 
-        outcome.take().context("launch task did not run")??;
+        if !outcome.take().context("launch task did not run")?? {
+            eprintln!("skipped: the platform started headless, so no window can be shown");
+            return Ok(());
+        }
         assert_eq!(hover_events.borrow().first(), Some(&true));
         assert_eq!(hover_events.borrow().last(), Some(&false));
         Ok(())
