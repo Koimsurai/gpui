@@ -14,8 +14,9 @@ an application using GPUI could notice:
 - Bug fixes that applications could observe.
 - New platform support, or changes to system requirements or dependencies.
 
-Changes to CI, tests, examples, internal refactoring, and documentation don't
-need an entry.
+Changes to CI, tests, benchmarks, examples, internal refactoring, and
+documentation don't need an entry. Neither do changes to benchmark and test
+tooling, such as APIs behind the `bench-support` and `test-support` features.
 
 Write one line per change, prefixed with the main crate, in the section that
 fits:
@@ -53,14 +54,21 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Changed
 
+- gpui: Fail to load images that would decode to more than 512 MiB, or to more than 128 MiB per animation frame, instead of allocating memory for them. ([#291](https://github.com/zed-industries/gpui/pull/291))
 - gpui_platform_apple: Debug builds that compile `test-support` no longer turn off `framebufferOnly` on window layers, so they present windows the same way release builds do. `Window::render_to_image` renders offscreen and never needed it. ([#354](https://github.com/zed-industries/gpui/pull/354))
 - gpui: No longer depends on `regex`. SVG text picks an emoji font using `icu_properties`, already a dependency through `url`, which also recognizes the emoji added in Unicode 17.
 - gpui_platform_linux: No longer depends on `smol`, and `gpui`'s `hot-reload` feature uses `async-io` directly instead of `smol`. The Linux sleep and wake listener now runs on GPUI's background executor instead of smol's global executor. ([#297](https://github.com/zed-industries/gpui/pull/297))
 - gpui: `FileDragPaths::new` resolves relative paths against the current working directory and leaves out paths that can't be resolved, such as empty ones, so a file dragged out of a window is the same file on every platform. On Wayland, relative paths were previously left out of the drag. ([#316](https://github.com/zed-industries/gpui/pull/316))
 - gpui: The profiler and hang detector read the time from the app's scheduler clock instead of the system clock, so under `TestAppContext` they measure the deterministic test clock: work only takes time when the test advances the clock. ([#288](https://github.com/zed-industries/gpui/pull/288))
+- gpui: `paint_line` skips lines that lie entirely above or below the content mask and works out glyph paint state once per line instead of once per glyph, so text paints faster. A background appearance set while text is being painted, such as from an underline handler, may apply to that text only from the next frame. ([#309](https://github.com/zed-industries/gpui/pull/309))
+- gpui: Replaying cached views is faster: a layer without nested layers is re-inserted with the bounds recorded when it was painted instead of being rebuilt, and fewer copies are made of each primitive added to the scene. ([#310](https://github.com/zed-industries/gpui/pull/310))
 
 ### Fixed
 
+- gpui_platform_apple: Shape characters a font lacks with the fonts it lists as fallbacks on macOS and iOS when the app added those fonts with `add_fonts`. Core Text looked fallback families up only among installed fonts and used a system font instead. ([#380](https://github.com/zed-industries/gpui/pull/380))
+- gpui_renderer_wgpu: Shape characters a font lacks with the fonts it lists as fallbacks on Linux and the web. ASCII characters went to a system font instead, and so did characters only a fallback family's other faces cover, such as a glyph only its Bold face has. ([#380](https://github.com/zed-industries/gpui/pull/380))
+- gpui_platform_windows: Kern text and position marks like macOS and Linux. DirectWrite applied only the ligature features gpui listed, so pairs such as "AV" and "To" kept their unkerned spacing, and fonts lost their `curs`, `abvm` and `blwm` positioning outside the scripts DirectWrite applies them to. Setting one of these font features to 0 still turns it off, except where DirectWrite requires it, such as `curs` in Arabic. ([#377](https://github.com/zed-industries/gpui/pull/377))
+- gpui_platform_linux: `Window::request_attention` asks the compositor to mark the window as wanting attention on Wayland, where it did nothing. ([#307](https://github.com/zed-industries/gpui/pull/307))
 - gpui_platform_windows: Omit the hidden native `TitleBar` from the Windows UI Automation tree when a window draws its own titlebar (`appears_transparent: true` or `titlebar: None`), so offscreen native Minimize/Maximize/Close buttons no longer duplicate custom caption buttons. ([#322](https://github.com/zed-industries/gpui/pull/322))
 - gpui: `gpui::block_on` no longer deadlocks when called re-entrantly, by updating `pollster` to 1.0. ([#336](https://github.com/zed-industries/gpui/pull/336))
 - gpui: Cached views redraw when the rem size changes through `Window::set_rem_size` or `Window::with_rem_size`, instead of replaying output laid out with the old rem size. ([#345](https://github.com/zed-industries/gpui/pull/345))
@@ -76,6 +84,8 @@ renames **Unreleased** to the version and date, and starts a new empty
 - gpui_util: `debug_panic!` no longer requires the calling crate to depend on `log`. ([#286](https://github.com/zed-industries/gpui/pull/286))
 - gpui: A file dropped onto a window from another application is no longer ignored when the last input before the drag was a key press. ([#323](https://github.com/zed-industries/gpui/pull/323))
 - gpui_platform_linux: On X11, `window_min_size` is converted to device pixels, so a window with a scale factor above 1 can no longer be resized smaller than its minimum size. ([#302](https://github.com/zed-industries/gpui/pull/302))
+- gpui_renderer_wgpu: Typing or deleting a character drawn with a fallback font, such as an emoji, a symbol or CJK text, no longer moves the line up or down on Linux and the web. A line's ascent and descent come from the fonts its runs ask for, as on macOS. ([#319](https://github.com/zed-industries/gpui/pull/319))
+- gpui_platform_windows: Typing or deleting a character drawn with a fallback font no longer moves the line up or down. A line's ascent and descent come from the fonts its runs ask for, as on macOS and Linux, so a run in a taller font set explicitly now counts towards them too. ([#319](https://github.com/zed-industries/gpui/pull/319))
 - gpui_platform_windows: Windows open at their requested position instead of a few pixels off (frameless windows 4 px too high, windows with a system title bar 12 px too low at 100% scale), because the window frame is no longer assumed to be split evenly on each side. ([#318](https://github.com/zed-industries/gpui/pull/318))
 - gpui_platform_windows: Fonts with no family name in the user's locale or in English are listed under their first name instead of being left out with an error. ([#327](https://github.com/zed-industries/gpui/pull/327))
 - gpui: `Window::layout_bounds` no longer panics with "parent absolute outer origin should be cached". ([#333](https://github.com/zed-industries/gpui/pull/333))
@@ -87,4 +97,5 @@ renames **Unreleased** to the version and date, and starts a new empty
 - gpui_platform_windows: Windows opened maximized or fullscreen appear in that state straight away instead of at their restore size first, and their first frame is drawn at the final size. A window opened maximized with `focus: false` no longer takes focus. ([#350](https://github.com/zed-industries/gpui/pull/350))
 - gpui_platform_windows: Windows with a hidden title bar now have the same resize areas along the top edge and corners as windows with a system title bar. The top corners were too wide, and resizing from the sides didn't reach as far up. ([#350](https://github.com/zed-industries/gpui/pull/350))
 - gpui_platform_windows: When the display scale changes, maximized windows with a system title bar keep the right size instead of drawing past the bottom of the window, and windows whose size in pixels doesn't change still update to the new scale. ([#350](https://github.com/zed-industries/gpui/pull/350))
+- gpui_platform: An image drawn larger than its pixel size no longer shows a faint line of what's next to it in the sprite atlas along its edges, on every renderer. ([#370](https://github.com/zed-industries/gpui/pull/370))
 - gpui_platform_windows: `WM_PASTE`, which clipboard managers send to paste, is delivered as Ctrl+V, so the focused element pastes instead of nothing happening. ([#369](https://github.com/zed-industries/gpui/pull/369))
