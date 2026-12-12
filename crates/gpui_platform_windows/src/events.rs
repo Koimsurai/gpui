@@ -499,23 +499,25 @@ impl WindowsWindowInner {
         Some(0)
     }
 
-    /// Clipboard managers paste the item they just put on the clipboard by sending `WM_PASTE`.
-    /// `DefWindowProc` ignores it in a window without an edit control, so it's delivered as the
-    /// Ctrl+V it stands for, and the focused element pastes as it does from the keyboard. The
-    /// keystroke carries its own Ctrl, since the key isn't down when a program only sends the
-    /// message.
-    fn handle_paste_msg(&self) -> Option<isize> {
-        let mut func = self.state.callbacks.input.take()?;
-        func(PlatformInput::KeyDown(KeyDownEvent {
-            keystroke: Keystroke {
-                modifiers: Modifiers::control(),
-                key: "v".to_string(),
-                key_char: None,
-            },
-            is_held: false,
-            prefer_character_input: false,
-        }));
-        self.state.callbacks.input.set(Some(func));
+    fn handle_paste_msg(self: &Rc<Self>) -> Option<isize> {
+        let focus_id = self.with_input_handler(|handler| handler.focus_id())??;
+        let item = read_from_clipboard()?;
+
+        // WM_PASTE can be sent while App is mutably borrowed, so defer both the query and the edit
+        // and check that the original field still has focus before pasting.
+        let this = Rc::downgrade(self);
+        self.executor
+            .spawn(async move {
+                let Some(this) = this.upgrade() else { return };
+                this.with_input_handler(|handler| {
+                    if handler.focus_id() == Some(focus_id)
+                        && handler.query_accepts_focused_text_input()
+                    {
+                        handler.paste(item);
+                    }
+                });
+            })
+            .detach();
         Some(0)
     }
 
