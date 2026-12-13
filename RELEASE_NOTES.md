@@ -156,4 +156,4 @@ renames **Unreleased** to the version and date, and starts a new empty
 - gpui: `ListState::scroll_to_reveal_item` now reveals unmeasured rows in variable-height lists, keeps visible rows in place, and pauses tail-following when navigating away from the end. ([#403](https://github.com/zed-industries/gpui/pull/403))
 - gpui: Scrolling a `div` with the wheel no longer pushes `ScrollHandle::offset()` past either end during render. Previously, controls such as scroll arrows could stay visible after reaching the end. ([#384](https://github.com/zed-industries/gpui/pull/384))
 - gpui_platform: An SVG icon or glyph drawn larger than its pixel size, or rotated, no longer shows faint pixels of what's next to it in the sprite atlas along its edges, on every renderer. ([#473](https://github.com/zed-industries/gpui/pull/473))
-- gpui_platform_windows: Apps no longer import `icuuc.dll`, which Windows only includes since Windows 10 1703.
+- gpui_platform_windows: Apps no longer import `icuuc.dll`, which Windows only includes since Windows 10 1703. ([#490](https://github.com/zed-industries/gpui/pull/490))
