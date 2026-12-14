@@ -303,12 +303,16 @@ impl WindowsWindowInner {
         None
     }
 
+    pub(crate) fn drain_foreground_tasks(&self) {
+        let mut runnables = self.main_receiver.clone().try_iter();
+        while let Some(Ok(runnable)) = runnables.next() {
+            WindowsDispatcher::execute_runnable(runnable);
+        }
+    }
+
     fn handle_timer_msg(&self, handle: HWND, wparam: WPARAM) -> Option<isize> {
         if wparam.0 == SIZE_MOVE_LOOP_TIMER_ID {
-            let mut runnables = self.main_receiver.clone().try_iter();
-            while let Some(Ok(runnable)) = runnables.next() {
-                WindowsDispatcher::execute_runnable(runnable);
-            }
+            self.drain_foreground_tasks();
             self.handle_paint_msg(handle)
         } else {
             None
@@ -848,41 +852,8 @@ impl WindowsWindowInner {
         }
     }
 
-    /// Tells the accessibility adapter whether the window is active, as `WM_ACTIVATE` last
-    /// reported it. Returns `false`, telling it nothing, while the adapter is in use.
-    fn update_a11y_window_focus(&self) -> bool {
-        let Ok(mut a11y) = self.state.a11y.try_borrow_mut() else {
-            return false;
-        };
-        let focused = self.state.a11y_window_focused.get();
-        let events = a11y
-            .as_mut()
-            .and_then(|a11y| a11y.adapter.update_window_focus_state(focused));
-        // Raising events can re-enter `handle_wm_getobject`, which borrows `a11y` too.
-        drop(a11y);
-        if let Some(events) = events {
-            events.raise();
-        }
-        true
-    }
-
     fn handle_activate_msg(self: &Rc<Self>, wparam: WPARAM) -> Option<isize> {
         let activated = wparam.loword() > 0;
-
-        self.state.a11y_window_focused.set(activated);
-        if !self.update_a11y_window_focus() {
-            // The adapter is in use: a screen reader asking for the tree as the window comes up
-            // can have this message delivered in the middle of that. Tell the adapter once it's
-            // free, or it keeps believing the window has no focus and reports no focused element.
-            let this = self.clone();
-            self.executor
-                .spawn(async move {
-                    if !this.update_a11y_window_focus() {
-                        log::debug!("accessibility adapter still in use; window focus not told");
-                    }
-                })
-                .detach();
-        }
 
         let this = self.clone();
 
@@ -910,6 +881,7 @@ impl WindowsWindowInner {
 
         self.executor
             .spawn(async move {
+                this.state.a11y.update_window_focus(activated);
                 if let Some(mut func) = this.state.callbacks.active_status_change.take() {
                     func(activated);
                     this.state.callbacks.active_status_change.set(Some(func));
@@ -933,16 +905,14 @@ impl WindowsWindowInner {
         if let Some(result) = hidden_titlebar_getobject_result(self.hide_title_bar, lparam) {
             return Some(result);
         }
-        let result = {
-            let mut a11y = self.state.a11y.borrow_mut();
-            let a11y = a11y.as_mut()?;
+        let result = self.state.a11y.with_adapter(|a11y| {
             a11y.adapter.handle_wm_getobject(
                 accesskit_windows::WPARAM(wparam.0),
                 accesskit_windows::LPARAM(lparam.0),
                 &mut a11y.activation_handler,
-            )?
-        };
-        // The borrow above must be dropped before calling `.into()`, because
+            )
+        })?;
+        // Release the adapter before calling `.into()`, because
         // it calls `UiaReturnRawElementProvider` which may send a nested
         // `WM_GETOBJECT` back into this window procedure.
         let lresult: accesskit_windows::LRESULT = result.into();

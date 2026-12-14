@@ -1998,7 +1998,9 @@ mod tests {
                 Accessibility::{
                     CUIAutomation, IUIAutomation, TreeScope_Subtree, UIA_HasKeyboardFocusPropertyId,
                 },
-                WindowsAndMessaging::{PostQuitMessage, SendMessageW, WA_ACTIVE, WM_ACTIVATE},
+                WindowsAndMessaging::{
+                    PostQuitMessage, SendMessageW, WA_ACTIVE, WA_INACTIVE, WM_ACTIVATE,
+                },
             },
         };
 
@@ -2019,7 +2021,7 @@ mod tests {
                     UIA_HasKeyboardFocusPropertyId,
                     &VARIANT::from(true),
                 )?;
-                Ok(window.FindFirst(TreeScope_Subtree, &has_focus).is_ok())
+                Ok(window.FindAll(TreeScope_Subtree, &has_focus)?.Length()? > 0)
             }
         }
 
@@ -2035,7 +2037,7 @@ mod tests {
                     unsafe { PostQuitMessage(0) };
                     return;
                 }
-                // Hidden, so the only activation the window sees is the one sent below.
+                // Keep the window hidden so only the test sends WM_ACTIVATE.
                 let options = WindowOptions {
                     show: false,
                     focus: false,
@@ -2057,23 +2059,35 @@ mod tests {
                         let hwnd = hwnd.context("window has no HWND")?;
                         let inner = crate::window::window_from_hwnd(HWND(hwnd as _))
                             .context("no window state for the HWND")?;
-                        {
-                            let _in_use = inner.state.a11y.borrow();
+                        let activate = |state: u32| {
                             // SAFETY: `hwnd` is the window just opened, which is still open.
                             unsafe {
                                 SendMessageW(
                                     HWND(hwnd as _),
                                     WM_ACTIVATE,
-                                    Some(WPARAM(WA_ACTIVE as usize)),
+                                    Some(WPARAM(state as usize)),
                                     Some(LPARAM(0)),
                                 )
                             };
-                        }
-                        // Let work deferred meanwhile run first.
+                        };
+                        inner
+                            .state
+                            .a11y
+                            .with_adapter(|_| {
+                                activate(WA_INACTIVE);
+                                inner.drain_foreground_tasks();
+                                activate(WA_ACTIVE);
+                                inner.drain_foreground_tasks();
+                                Some(())
+                            })
+                            .context("window has no accessibility adapter")?;
                         cx.spawn(async |_| {}).await;
-                        let (sender, receiver) = futures::channel::oneshot::channel();
-                        std::thread::spawn(move || sender.send(screen_reader_finds_focus(hwnd)));
-                        receiver.await?.map(Some)
+                        cx.background_executor()
+                            .dedicated()
+                            .name("screen-reader")
+                            .spawn(move |_| async move { screen_reader_finds_focus(hwnd) })
+                            .await
+                            .map(Some)
                     }
                     .await;
                     *outcome.borrow_mut() = Some(result);
