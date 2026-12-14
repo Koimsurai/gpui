@@ -2070,18 +2070,15 @@ mod tests {
                                 )
                             };
                         };
-                        inner
-                            .state
-                            .a11y
-                            .with_adapter(|_| {
-                                activate(WA_INACTIVE);
-                                inner.drain_foreground_tasks();
-                                activate(WA_ACTIVE);
-                                inner.drain_foreground_tasks();
-                                Some(())
-                            })
-                            .context("window has no accessibility adapter")?;
-                        cx.spawn(async |_| {}).await;
+                        {
+                            // Let the activation tasks run while the adapter is still busy,
+                            // without recursively polling the foreground executor.
+                            let _in_use = inner.state.a11y.hold_adapter();
+                            activate(WA_INACTIVE);
+                            cx.spawn(async |_| {}).await;
+                            activate(WA_ACTIVE);
+                            cx.spawn(async |_| {}).await;
+                        }
                         cx.background_executor()
                             .dedicated()
                             .name("screen-reader")

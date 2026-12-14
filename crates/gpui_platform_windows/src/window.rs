@@ -1265,10 +1265,23 @@ impl A11yState {
         f: impl FnOnce(&mut A11yAdapter) -> Option<T>,
     ) -> Option<T> {
         let result = self.adapter.borrow_mut().as_mut().and_then(f);
+        self.flush_pending_focus();
+        result
+    }
+
+    #[cfg(all(test, feature = "d3d11"))]
+    pub(crate) fn hold_adapter(&self) -> impl Drop + '_ {
+        let adapter = self.adapter.borrow_mut();
+        gpui_util::defer(move || {
+            drop(adapter);
+            self.flush_pending_focus();
+        })
+    }
+
+    fn flush_pending_focus(&self) {
         if let Some(focused) = self.pending_focus.take() {
             self.update_window_focus(focused);
         }
-        result
     }
 
     pub(crate) fn update_window_focus(&self, focused: bool) {
