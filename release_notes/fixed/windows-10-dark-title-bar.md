@@ -1,1 +1,1 @@
-gpui_platform_windows: Windows 10 1809 to 1909 get a dark title bar in dark mode, and builds before 1809 no longer log an error for every window opened.
+gpui_platform_windows: Native title bars follow dark mode on Windows 10 versions 1809 through 1909. Earlier builds no longer log a dark mode error when a window opens. Title bars also follow system theme changes when no appearance callback is registered.
