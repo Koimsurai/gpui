@@ -101,6 +101,8 @@ fn run_example() {
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                // Only on this fork branch, for the border screenshots: no system title bar.
+                titlebar: None,
                 ..Default::default()
             },
             |_, cx| {
