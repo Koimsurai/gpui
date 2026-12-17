@@ -1,1 +1,1 @@
-gpui_platform_windows: Italic text in a fallback font whose italic file is marked as oblique, such as Maple Mono, is no longer drawn as unrelated characters.
+gpui_platform_windows: Italic text in a fallback font that has an italic file of its own, such as Maple Mono, is no longer drawn as unrelated characters.

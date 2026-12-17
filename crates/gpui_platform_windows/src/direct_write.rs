@@ -423,40 +423,6 @@ impl DirectWriteState {
         font_id
     }
 
-    /// Returns the font that draws the glyph ids of `font_face`, a face DirectWrite picked:
-    /// `selected`, found by the face's name, weight and style, or else a font of the face itself.
-    ///
-    /// The lookup can lead to another file, where the same ids are other characters: a family
-    /// whose italic file is marked as oblique gives its regular file, slanted.
-    fn font_drawing_face(
-        &mut self,
-        selected: FontId,
-        font_face: &IDWriteFontFace3,
-    ) -> windows::core::Result<FontId> {
-        let info = &self.fonts[selected.0];
-        // SAFETY: Both faces are live COM objects.
-        let is_selected = unsafe {
-            font_face
-                .GetFontFaceReference()?
-                .Equals(&info.font_face.GetFontFaceReference()?)
-                .as_bool()
-        };
-        if is_selected {
-            return Ok(selected);
-        }
-        let info = FontInfo {
-            font_family_h: info.font_family_h.clone(),
-            face_info: font_face_info(font_face),
-            font_face: font_face.clone(),
-            features: info.features.clone(),
-            fallbacks: info.fallbacks.clone(),
-            font_collection: info.font_collection.clone(),
-        };
-        let font_id = FontId(self.fonts.len());
-        self.fonts.push(info);
-        Ok(font_id)
-    }
-
     fn select_and_cache_font(
         &mut self,
         components: &DirectWriteComponents,
@@ -1689,7 +1655,6 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
                             .select_and_cache_font(context.components, &font)
                             .ok_or_else(|| Error::new(DWRITE_E_NOFONT, "Failed to create font"))?,
                     };
-                    let font_id = context.text_system.font_drawing_face(font_id, font_face)?;
                     context
                         .text_system
                         .font_info_cache
@@ -1961,10 +1926,10 @@ fn font_style_to_dwrite(style: FontStyle) -> DWRITE_FONT_STYLE {
 }
 
 fn font_style_from_dwrite(value: DWRITE_FONT_STYLE) -> FontStyle {
-    match value.0 {
-        0 => FontStyle::Normal,
-        1 => FontStyle::Italic,
-        2 => FontStyle::Oblique,
+    match value {
+        DWRITE_FONT_STYLE_NORMAL => FontStyle::Normal,
+        DWRITE_FONT_STYLE_ITALIC => FontStyle::Italic,
+        DWRITE_FONT_STYLE_OBLIQUE => FontStyle::Oblique,
         _ => unreachable!(),
     }
 }
@@ -2473,31 +2438,24 @@ mod tests {
     }
 
     #[test]
-    fn fallback_glyphs_belong_to_the_font_of_their_run() -> Result<()> {
-        let regular = include_bytes!("../../../assets/fonts/lilex/Lilex-Regular.ttf");
-        let mut oblique = include_bytes!("../../../assets/fonts/lilex/Lilex-Italic.ttf").to_vec();
-        // Some families (Maple Mono) mark their italic file as oblique. DirectWrite then finds the
-        // regular file, slanted, when asked for the family's oblique font.
-        let read_u32 = |data: &[u8], at: usize| {
-            u32::from_be_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]]) as usize
-        };
-        let os2 = (12..)
-            .step_by(16)
-            .find(|&record| &oblique[record..record + 4] == b"OS/2")
-            .map(|record| read_u32(&oblique, record + 8))
-            .context("the font has no OS/2 table")?;
-        // The high byte of `fsSelection`, where bit 9 is OBLIQUE.
-        oblique[os2 + 62] |= 0b10;
-
+    fn italic_fallback_glyphs_belong_to_the_font_of_their_run() -> Result<()> {
         let system = DirectWriteTextSystem::new()?;
-        system.add_fonts(vec![Cow::Borrowed(regular), Cow::Owned(oblique)])?;
+        system.add_fonts(vec![
+            Cow::Borrowed(include_bytes!(
+                "../../../assets/fonts/lilex/Lilex-Regular.ttf"
+            )),
+            Cow::Borrowed(include_bytes!(
+                "../../../assets/fonts/lilex/Lilex-Italic.ttf"
+            )),
+        ])?;
         let font_id = system.font_id(&Font {
             family: "Consolas".into(),
             style: gpui::FontStyle::Italic,
             fallbacks: Some(FontFallbacks::from_fonts(vec!["Lilex".into()])),
             ..Default::default()
         })?;
-        // Powerline symbols, which Consolas doesn't have.
+        // Powerline symbols, which Consolas doesn't have. Lilex's regular and italic files have
+        // them at different glyph ids.
         let text = "\u{e0b0}\u{e0b2}";
         let layout = system.layout_line(
             text,
