@@ -1,7 +1,7 @@
 name: x11-drop
 
-# Fork only, not for upstream: drags files from a GTK window onto a GPUI window under Xvfb.
-# Runs on pushes to this branch only.
+# Fork only, not for upstream: the X11 window tests, and files dragged from a GTK window onto a
+# GPUI window, with and without the fix. Runs on pushes to this branch only.
 on:
   push:
     branches: [x11-drop-repro]
@@ -10,11 +10,20 @@ permissions:
   contents: read
 
 jobs:
-  drop:
+  x11:
+    name: ${{ matrix.task }} (${{ matrix.code }})
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        code: [before, after]
+        task: [suite, drag, checks]
+        exclude:
+          - { code: before, task: checks }
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      RUST_BACKTRACE: '1'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -23,15 +32,33 @@ jobs:
       - name: Test tools
         run: |
           sudo apt-get install -y --no-install-recommends \
-            xvfb xauth openbox xdotool imagemagick python3-gi gir1.2-gtk-3.0 fonts-dejavu-core
-      - name: Build
+            xvfb xauth openbox xdotool xclip x11-utils x11-xkb-utils imagemagick \
+            python3-gi gir1.2-gtk-3.0 fonts-dejavu-core
+      - name: Take the fix out, keeping its test
+        if: matrix.code == 'before'
+        run: |
+          sed -i '/The whole list, however many files it has/{N;s/.*/                        1024,/}' \
+            crates/gpui_platform_linux/src/linux/x11/client.rs
+          git diff --exit-code && exit 1 || git diff
+      - name: Window tests
+        if: matrix.task == 'suite'
+        run: bash .github/scripts/linux-window-tests.sh x11
+      - name: Build the example
+        if: matrix.task == 'drag'
         run: cargo build --locked -p gpui --example dump_drop
       - name: Drag
+        if: matrix.task == 'drag'
         run: |
           xvfb-run -a -s '-screen 0 1024x640x24' \
-            bash .github/scripts/x11-drop.sh shots 20 100
+            bash .github/scripts/x11-drop.sh shots 20 100 1000 5000
+      - name: Clippy
+        if: matrix.task == 'checks'
+        run: cargo clippy --locked -p gpui_platform_linux --all-targets -- -D warnings
+      - name: Crate tests
+        if: matrix.task == 'checks'
+        run: cargo test --locked -p gpui_platform_linux
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
+        if: always() && matrix.task == 'drag'
         with:
-          name: x11-drop-${{ github.sha }}
+          name: drag-${{ matrix.code }}
           path: shots
