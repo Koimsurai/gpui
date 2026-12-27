@@ -1054,7 +1054,8 @@ impl X11Client {
                         state.atoms.XDND_DATA,
                         AtomEnum::ANY,
                         0,
-                        1024,
+                        // The whole list, however many files it has.
+                        u32::MAX,
                     ),
                 )
                 .log_err();
